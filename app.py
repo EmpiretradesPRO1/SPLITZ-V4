@@ -809,14 +809,52 @@ processBtn.addEventListener('click', async () => {
     const data = await res.json();
     clearInterval(ticker);
     if (!res.ok || data.error) throw new Error(data.error || 'Processing failed');
-    setStep(5, 100, 'Done!', 'Your video is ready');
-    setTimeout(() => {
-      document.getElementById('progressCard').classList.remove('show');
-      document.getElementById('downloadCard').classList.add('show');
-      document.getElementById('downloadBtn').href = '/download/' + data.job_id;
-      processBtn.disabled = false;
-      processBtn.querySelector('.btn-cta-label').textContent = '🔀 Chop & Shuffle';
-    }, 1000);
+    
+    const jobId = data.job_id;
+    
+    // Poll for completion
+    const poll = setInterval(async () => {
+      try {
+        const sr = await fetch('/status/' + jobId);
+        const sd = await sr.json();
+        if (sd.status === 'done') {
+          clearInterval(poll);
+          setStep(5, 100, 'Done!', 'Your video is ready');
+          setTimeout(() => {
+            document.getElementById('progressCard').classList.remove('show');
+            document.getElementById('downloadCard').classList.add('show');
+            document.getElementById('downloadBtn').href = '/download/' + jobId;
+            processBtn.disabled = false;
+            processBtn.querySelector('.btn-cta-label').textContent = '🔀 Chop & Shuffle';
+          }, 800);
+        } else if (sd.status === 'error') {
+          clearInterval(poll);
+          throw new Error(sd.error || 'Processing failed');
+        }
+      } catch(e) {
+        if (e.message && e.message !== 'Failed to fetch') {
+          clearInterval(poll);
+          document.getElementById('progressCard').classList.remove('show');
+          errorBox.textContent = '❌ ' + e.message;
+          errorBox.classList.add('show');
+          processBtn.disabled = false;
+          processBtn.querySelector('.btn-cta-label').textContent = '🔀 Chop & Shuffle';
+        }
+      }
+    }, 3000);
+    
+    // Continue fake progress while polling
+    const poller = setInterval(() => {
+      if (prog < 88) {
+        prog += Math.random() * 1.5;
+        const p = Math.min(prog, 88);
+        if (p < 25) setStep(1, p, 'Uploading...', 'Sending your video to the server');
+        else if (p < 50) setStep(2, p, 'Cutting clips...', 'Slicing video into ' + clipSlider.value + 's pieces');
+        else if (p < 70) setStep(3, p, 'Shuffling...', 'Randomizing clip order');
+        else setStep(4, p, 'Stitching...', 'Building your final video');
+      }
+    }, 2000);
+    
   } catch (err) {
     clearInterval(ticker);
     document.getElementById('progressCard').classList.remove('show');
@@ -864,8 +902,7 @@ def cut_and_shuffle(input_path, clip_length, output_duration, job_id):
         clip_path = os.path.join(clips_dir, f'clip_{i:04d}.mp4')
         subprocess.run([
             'ffmpeg', '-y', '-ss', str(start), '-i', input_path,
-            '-t', str(clip_length), '-an', '-c:v', 'libx264',
-            '-preset', 'ultrafast', '-crf', '23',
+            '-t', str(clip_length), '-an', '-c', 'copy',
             '-avoid_negative_ts', 'make_zero', clip_path
         ], capture_output=True)
         if os.path.exists(clip_path):
@@ -886,8 +923,7 @@ def cut_and_shuffle(input_path, clip_length, output_duration, job_id):
     output_path = os.path.join(OUTPUT_FOLDER, f'{job_id}_output.mp4')
     subprocess.run([
         'ffmpeg', '-y', '-f', 'concat', '-safe', '0',
-        '-i', concat_file, '-c:v', 'libx264', '-preset', 'ultrafast',
-        '-crf', '23', '-an', output_path
+        '-i', concat_file, '-c', 'copy', '-an', output_path
     ], capture_output=True)
     import shutil
     shutil.rmtree(clips_dir, ignore_errors=True)
@@ -907,6 +943,21 @@ def logo():
     return '', 404
 
 
+# In-memory job status store
+jobs = {}
+
+def process_video_bg(job_id, input_path, clip_length, output_duration):
+    jobs[job_id] = {'status': 'processing', 'progress': 5}
+    try:
+        cut_and_shuffle(input_path, clip_length, output_duration, job_id)
+        if os.path.exists(input_path):
+            os.remove(input_path)
+        jobs[job_id] = {'status': 'done', 'progress': 100}
+    except Exception as e:
+        if os.path.exists(input_path):
+            os.remove(input_path)
+        jobs[job_id] = {'status': 'error', 'error': str(e)}
+
 @app.route('/process', methods=['POST'])
 def process():
     if 'video' not in request.files:
@@ -922,14 +973,19 @@ def process():
     filename = secure_filename(file.filename)
     input_path = os.path.join(UPLOAD_FOLDER, f'{job_id}_{filename}')
     file.save(input_path)
-    try:
-        output_path = cut_and_shuffle(input_path, clip_length, output_duration, job_id)
-        os.remove(input_path)
-        return jsonify({'job_id': job_id})
-    except Exception as e:
-        if os.path.exists(input_path):
-            os.remove(input_path)
-        return jsonify({'error': str(e)}), 500
+    import threading
+    t = threading.Thread(target=process_video_bg, args=(job_id, input_path, clip_length, output_duration))
+    t.daemon = True
+    t.start()
+    return jsonify({'job_id': job_id, 'status': 'processing'})
+
+@app.route('/status/<job_id>')
+def status(job_id):
+    job_id = job_id.replace('..', '').replace('/', '')
+    job = jobs.get(job_id)
+    if not job:
+        return jsonify({'status': 'not_found'}), 404
+    return jsonify(job)
 
 
 @app.route('/download/<job_id>')
